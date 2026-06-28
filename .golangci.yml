@@ -1,0 +1,40 @@
+version: "2"
+
+run:
+  timeout: 5m
+  tests: true
+
+linters:
+  default: standard
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - gosec
+    - depguard
+  settings:
+    depguard:
+      rules:
+        main:
+          deny:
+            # Pitfall 4 guard: jwx v4 requires GOEXPERIMENT=jsonv2 and breaks
+            # `go build`. This project pins lestrrat-go/jwx v2 — flag any v4 import.
+            - pkg: github.com/lestrrat-go/jwx/v4
+              desc: "use lestrrat-go/jwx/v2; v4 requires GOEXPERIMENT=jsonv2 (Pitfall 4)"
+            # What NOT to use (CLAUDE.md): abandoned/replaced libraries.
+            - pkg: github.com/dgrijalva/jwt-go
+              desc: "abandoned; use github.com/golang-jwt/jwt/v5"
+            - pkg: github.com/gorilla/mux
+              desc: "archived; use github.com/go-chi/chi/v5"
+            - pkg: gorm.io/gorm
+              desc: "GORM hides tenant scoping; use pgx/v5 + sqlc"
+
+formatters:
+  enable:
+    - gofmt
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

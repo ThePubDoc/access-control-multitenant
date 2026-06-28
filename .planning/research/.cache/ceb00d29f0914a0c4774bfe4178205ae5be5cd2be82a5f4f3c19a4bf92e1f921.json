@@ -1,0 +1,1 @@
+{"content":"stretchr/testify latest (Aug 2025); provides assert, require, mock, suite sub-packages; assert doesn't stop test on failure, require does; mock.Mock for interface mocking; suite.Suite for setup/teardown; widely used in Go ecosystem","source":"web","provider":"websearch","confidence":"LOW","fetched_at":"2026-06-26T14:53:22.421Z","ttl":86400000,"kind":"docs"}

@@ -1,0 +1,25 @@
+version: "2"
+sql:
+  - engine: "postgresql"
+    # Query source lives in the auth repo; schema is the goose migrations dir
+    # so sqlc type-checks queries against the real DDL.
+    queries:
+      - "internal/auth/repo/queries.sql"
+      - "internal/auth/repo/audit_queries.sql"
+      - "internal/auth/repo/auth_queries.sql"
+      - "internal/auth/repo/refresh_queries.sql"
+      - "internal/auth/repo/pdp_queries.sql"
+      - "internal/auth/repo/expense_queries.sql"
+      - "internal/auth/repo/user_queries.sql"
+    schema: "migrations/"
+    gen:
+      go:
+        # pgx/v5 DBTX interface so both *pgxpool.Pool and pgx.Tx satisfy it —
+        # the tx is what carries the SET LOCAL tenant context (D-13).
+        sql_package: "pgx/v5"
+        package: "db"
+        out: "internal/auth/db"
+        emit_json_tags: true
+        emit_pointers_for_null_types: true
+        emit_interface: false
+        emit_exact_table_names: false

@@ -1,0 +1,302 @@
+# docker-compose for the full vertical slice: Postgres + Redis + auth + pdp +
+# gateway + user + expense + a one-shot seed. `docker compose -f
+# deploy/docker-compose.yml up` brings the stack up; the app services wait for the
+# Postgres + Redis healthchecks (and the one-shot seed), migrate as
+# migrations_user, then serve. EVERY service speaks JSON over HTTP/1.1 (chi):
+# auth exposes the REST + PAP surface on :8080; pdp exposes POST /v1/authz/check
+# on :9090; user on :9091; expense on :9092.
+#
+# gateway fronts the stack on :8081 as the single validated REST choke point
+# (DOM-01): it reverse-proxies the public auth routes, publishes a merged two-key
+# JWKS (user + service public keys, D-07), validates user tokens, applies coarse
+# RBAC + the tenant guard, mints aud-bound service tokens, and calls the user/
+# expense backends over HTTP. It is STATELESS (D-14) — NO Postgres, NO Redis.
+#
+# ONE shared image (access-control-multitenant:local) holds ALL service binaries:
+# the Dockerfile compiles every cmd/* in a single pass (deps built once), and each
+# service below selects its binary via `command: ["/app/<service>"]`. Only the
+# `auth` service carries `build:`; every other service references the same image
+# tag, so `docker compose build` (or `up --build`) builds the image EXACTLY ONCE —
+# no six-way parallel compile, no build-time memory blow-up.
+#
+# Container healthchecks use the static /app/healthcheck binary baked into the
+# image (the distroless runtime has no shell/curl/wget): it does a GET /healthz and
+# exits 0 only on a 200.
+
+x-app-image: &app-image
+  image: access-control-multitenant:local
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: access_control
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      # Role creation runs once at first init, BEFORE any migration (PITFALLS 2).
+      - ../deploy/initdb:/docker-entrypoint-initdb.d:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d access_control"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # auth: the authentication + PAP REST surface (:8080). This is the ONE service
+  # that carries `build:` — it builds the single shared image that every other
+  # service references via the *app-image anchor, so the image is built once.
+  auth:
+    <<: *app-image
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["/app/auth"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      # Gate boot on the one-shot seed COMPLETING (it owns the authoritative
+      # migration step). Without this, auth/pdp/user/expense + seed all run goose
+      # Up concurrently on a fresh DB and race ("relation already exists"). The seed
+      # migrates first; every other service then finds the schema applied and its
+      # own goose Up is a no-op. This keeps OPS-01 (no manual steps) — the seed runs
+      # automatically as part of `docker compose up`.
+      seed:
+        condition: service_completed_successfully
+    environment:
+      # Runtime pool connects as app_user (non-owner, RLS-enforced).
+      APP_DATABASE_URL: postgres://app_user:app_pw@postgres:5432/access_control?sslmode=disable
+      # Boot migrations connect as migrations_user (table owner).
+      APP_MIGRATIONS_DATABASE_URL: postgres://migrations_user:migrations_pw@postgres:5432/access_control?sslmode=disable
+      APP_REDIS_URL: redis://redis:6379/0
+      APP_SIGNING_KEY_PATH: /app/keys/ed25519_dev.pem
+      APP_SIGNING_KID: dev-ed25519-1
+      APP_AUTH_ISSUER: auth-service
+      APP_HTTP_ADDR: ":8080"
+      APP_LOG_LEVEL: info
+    ports:
+      - "8080:8080"
+
+  # pdp: the read-only Policy Decision Point (D-01). Runs /app/pdp from the shared
+  # image. It shares Postgres (tenant RBAC/ABAC reads via RunInTenantTx) and Redis
+  # (the versioned decision cache + the version counters the auth/PAP INCRs, D-16).
+  # It issues no tokens, so it needs no signing key. Serves POST /v1/authz/check +
+  # GET /healthz on :9090; the healthcheck execs /app/healthcheck against
+  # http://localhost:9090/healthz (no shell in the distroless image).
+  pdp:
+    <<: *app-image
+    command: ["/app/pdp"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      # See the auth block: gate on the one-shot seed so the schema is applied
+      # exactly once (no concurrent goose-Up race), with no manual steps (OPS-01).
+      seed:
+        condition: service_completed_successfully
+    environment:
+      # Runtime pool connects as app_user (non-owner, RLS-enforced).
+      APP_DATABASE_URL: postgres://app_user:app_pw@postgres:5432/access_control?sslmode=disable
+      # Boot migrations connect as migrations_user (table owner).
+      APP_MIGRATIONS_DATABASE_URL: postgres://migrations_user:migrations_pw@postgres:5432/access_control?sslmode=disable
+      APP_REDIS_URL: redis://redis:6379/0
+      APP_HTTP_ADDR: ":9090"
+      APP_LOG_LEVEL: info
+    ports:
+      - "9090:9090"
+    healthcheck:
+      test: ["CMD", "/app/healthcheck", "http://localhost:9090/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # gateway: the stateless API gateway / REST edge (DOM-01). Runs /app/gateway. It
+  # holds NO datastore (D-14) — deliberately NO APP_DATABASE_URL / APP_REDIS_URL. It
+  # mints service tokens with a DEDICATED key whose kid (dev-ed25519-svc-1) is
+  # DISTINCT from the auth user kid (dev-ed25519-1) — separate trust domains (D-07).
+  gateway:
+    <<: *app-image
+    command: ["/app/gateway"]
+    # The gateway is the public choke point: it must come up AFTER its whole backend
+    # graph is up so a client hitting :8081 reaches a complete slice (OPS-01). pdp,
+    # user, and expense each expose a working HTTP /healthz, so the gateway gates on
+    # all three being HEALTHY. auth carries no container healthcheck, so the gateway
+    # gates on it having STARTED.
+    depends_on:
+      auth:
+        condition: service_started
+      pdp:
+        condition: service_healthy
+      user:
+        condition: service_healthy
+      expense:
+        condition: service_healthy
+    environment:
+      APP_HTTP_ADDR: ":8081"
+      APP_LOG_LEVEL: info
+      APP_GATEWAY_ISSUER: gateway
+      # User signing-key material: the gateway publishes the user PUBLIC key in its
+      # merged JWKS (D-07). Same dev key + kid the auth service signs user tokens with.
+      APP_SIGNING_KEY_PATH: /app/keys/ed25519_dev.pem
+      APP_SIGNING_KID: dev-ed25519-1
+      APP_AUTH_ISSUER: auth-service
+      # Dedicated SERVICE signing key (distinct kid, D-07) — read-only dev key baked
+      # into the image under /app/keys (mirrors the auth key).
+      APP_SERVICE_SIGNING_KEY_PATH: /app/keys/ed25519_service_dev.pem
+      APP_SERVICE_SIGNING_KID: dev-ed25519-svc-1
+      # Public-route targets: reverse-proxy auth REST to the auth service; validate
+      # inbound user tokens against the auth JWKS (D-02/D-13). The gateway publishes
+      # its OWN merged JWKS at APP_SERVICE_JWKS_URL (D-07).
+      APP_AUTH_SVC_URL: http://auth:8080
+      APP_AUTH_JWKS_URL: http://auth:8080/.well-known/jwks.json
+      APP_SERVICE_JWKS_URL: http://gateway:8081/.well-known/jwks.json
+      # Domain backend HTTP base URLs — the user + expense services below. The
+      # gateway mints an OBO service token per hop, audience-bound to the target
+      # backend (D-09): user calls get aud=user-svc, expense calls get
+      # aud=expense-svc. These audiences MUST match each service's own
+      # APP_SERVICE_AUDIENCE (the aud==self pin), so they are stated explicitly here.
+      APP_USER_SVC_URL: http://user:9091
+      APP_EXPENSE_SVC_URL: http://expense:9092
+      APP_USER_SVC_AUDIENCE: user-svc
+      APP_EXPENSE_SVC_AUDIENCE: expense-svc
+    ports:
+      - "8081:8081"
+    healthcheck:
+      test: ["CMD", "/app/healthcheck", "http://localhost:8081/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # user: the User Management domain HTTP service (D-01/D-03). Runs /app/user. It
+  # owns the user lifecycle (list/get/create/deactivate) + user→role assignment with
+  # the privilege-escalation guard (D-06). It VERIFIES the inbound aud=user-svc
+  # service token against the gateway's merged JWKS (it never mints, so it carries NO
+  # signing key), runs every request through its PEP→PDP fine-grained check (D-05),
+  # and persists under app_user + RLS (migrates as migrations_user at boot, D-14).
+  user:
+    <<: *app-image
+    command: ["/app/user"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      pdp:
+        condition: service_healthy
+      # Gate on the one-shot seed completing so the schema is applied once (no
+      # concurrent goose-Up race) before this service migrates (a no-op) and serves.
+      seed:
+        condition: service_completed_successfully
+    environment:
+      # Runtime pool connects as app_user (non-owner, RLS-enforced).
+      APP_DATABASE_URL: postgres://app_user:app_pw@postgres:5432/access_control?sslmode=disable
+      # Boot migrations connect as migrations_user (table owner).
+      APP_MIGRATIONS_DATABASE_URL: postgres://migrations_user:migrations_pw@postgres:5432/access_control?sslmode=disable
+      APP_REDIS_URL: redis://redis:6379/0
+      # The PEP calls the PDP for the fine-grained CheckPermission on every request.
+      APP_PDP_URL: http://pdp:9090
+      # The receiving service-auth middleware fetches the SERVICE verification key
+      # from the gateway's merged JWKS to validate the inbound aud-bound token.
+      APP_SERVICE_JWKS_URL: http://gateway:8081/.well-known/jwks.json
+      APP_HTTP_ADDR: ":9091"
+      # aud==self pin: the gateway mints user calls with aud=user-svc; this service
+      # rejects any token not bound to it (D-09).
+      APP_SERVICE_AUDIENCE: user-svc
+      APP_LOG_LEVEL: info
+    ports:
+      - "9091:9091"
+    # HTTP healthcheck: the unauthenticated GET /healthz route is mounted OUTSIDE the
+    # service-auth group, so /app/healthcheck reaches it while every /v1 route stays
+    # fully authenticated.
+    healthcheck:
+      test: ["CMD", "/app/healthcheck", "http://localhost:9091/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # expense: the Expense domain HTTP service (D-01/D-02). Runs /app/expense.
+  # Create→pending; Approve is the ABAC headline — it loads the persisted row under
+  # RLS and asks the PDP to decide on the ROW's department + amount (D-04), so a
+  # client can never understate the amount to clear the limit. Identical wiring to
+  # user with a distinct port + audience: it VERIFIES aud=expense-svc, calls
+  # http://pdp:9090, persists under app_user + RLS.
+  expense:
+    <<: *app-image
+    command: ["/app/expense"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      pdp:
+        condition: service_healthy
+      # Gate on the one-shot seed completing so the schema is applied once (no
+      # concurrent goose-Up race) before this service migrates (a no-op) and serves.
+      seed:
+        condition: service_completed_successfully
+    environment:
+      # Runtime pool connects as app_user (non-owner, RLS-enforced).
+      APP_DATABASE_URL: postgres://app_user:app_pw@postgres:5432/access_control?sslmode=disable
+      # Boot migrations connect as migrations_user (table owner).
+      APP_MIGRATIONS_DATABASE_URL: postgres://migrations_user:migrations_pw@postgres:5432/access_control?sslmode=disable
+      APP_REDIS_URL: redis://redis:6379/0
+      APP_PDP_URL: http://pdp:9090
+      APP_SERVICE_JWKS_URL: http://gateway:8081/.well-known/jwks.json
+      APP_HTTP_ADDR: ":9092"
+      # aud==self pin: the gateway mints expense calls with aud=expense-svc.
+      APP_SERVICE_AUDIENCE: expense-svc
+      APP_LOG_LEVEL: info
+    ports:
+      - "9092:9092"
+    healthcheck:
+      test: ["CMD", "/app/healthcheck", "http://localhost:9092/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # seed: the ONE-SHOT demo-data populator (D-10, OPS-01). Runs /app/seed. It
+  # applies migrations as migrations_user, then seeds the two demo tenants (acme +
+  # globex) — admins, the tenant_admin > approver > member role hierarchy, the demo
+  # approver with department=sales + approval_limit=1000, the expense:approve ABAC
+  # policy, and one within-limit (500) + one over-limit (5000) demo expense per
+  # tenant. It is IDEMPOTENT and runs to completion then EXITS 0 — restart "no"
+  # keeps it one-shot. This is what makes `docker compose up` reach a seeded,
+  # demo-ready stack with NO manual steps. cmd/seed uses config.MustLoad (like
+  # cmd/auth), which requires a signing key, so it carries the same dev key + kid
+  # even though it mints nothing. It only needs postgres healthy.
+  seed:
+    <<: *app-image
+    command: ["/app/seed"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # Runtime pool connects as app_user (seeds through the same RLS-scoped layer).
+      APP_DATABASE_URL: postgres://app_user:app_pw@postgres:5432/access_control?sslmode=disable
+      # Boot migrations connect as migrations_user (table owner).
+      APP_MIGRATIONS_DATABASE_URL: postgres://migrations_user:migrations_pw@postgres:5432/access_control?sslmode=disable
+      APP_REDIS_URL: redis://redis:6379/0
+      # config.MustLoad requires a signing key + kid; the seed mints nothing, but the
+      # shared loader validates it, so the dev key (same as auth) is provided.
+      APP_SIGNING_KEY_PATH: /app/keys/ed25519_dev.pem
+      APP_SIGNING_KID: dev-ed25519-1
+      APP_LOG_LEVEL: info
+
+volumes:
+  pgdata:

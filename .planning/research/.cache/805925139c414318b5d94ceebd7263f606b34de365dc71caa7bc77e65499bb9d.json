@@ -1,0 +1,1 @@
+{"content":"golang-jwt/jwt v5.3.1 (Jan 2026); supports HMAC HS256/384/512, RSA RS256/384/512, RSA-PSS PS256/384/512, ECDSA ES256/384/512, EdDSA Ed25519; RegisteredClaims struct; WithValidMethods() prevents alg-substitution attacks; requires Go 1.21+","source":"web","provider":"webfetch","confidence":"MEDIUM","fetched_at":"2026-06-26T14:52:46.679Z","ttl":86400000,"kind":"docs"}
